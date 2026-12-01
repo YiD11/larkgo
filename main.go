@@ -12,6 +12,7 @@ import (
 	"log"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -28,20 +29,25 @@ type bridge struct {
 	allow map[string]bool // open_ids whose messages are forwarded
 	botID string          // open_id of the bot itself
 
-	// seen and order hold the last 1024 message_ids; only consume touches them.
+	// seen and order hold the last 1024 message_ids; only message touches them.
 	seen  map[string]bool
 	order []string
 
 	// last is the message_id most recently forwarded to the session.
-	// Permission prompts are sent as replies to it.
+	// Permission cards are sent as replies to it.
 	last atomic.Pointer[string]
+
+	// pending holds, by request_id, the permission requests whose card has
+	// not been answered.
+	mu      sync.Mutex
+	pending map[string]permission
 }
 
 func main() {
 	log.SetFlags(0)
 	log.SetPrefix("larkgo: ")
 
-	b := &bridge{allow: map[string]bool{}, seen: map[string]bool{}}
+	b := &bridge{allow: map[string]bool{}, seen: map[string]bool{}, pending: map[string]permission{}}
 	flag.Func("allow", "open_id of a sender whose messages are forwarded; repeatable (default: the user logged in to lark-cli)", func(v string) error {
 		b.allow[v] = true
 		return nil
@@ -118,40 +124,50 @@ func main() {
 	})
 
 	// Claude Code sends this when a tool call waits for approval. The answer
-	// comes back as a Feishu message and is recognized in consume.
+	// comes back as a click on the card, handled in action, or as a typed
+	// message, recognized in message.
 	b.srv.AddNotificationHandler("notifications/claude/channel/permission_request", func(ctx context.Context, n mcp.JSONRPCNotification) {
 		last := b.last.Load()
 		if last == nil {
 			return
 		}
 		p := n.Params.AdditionalFields
-		// description and input_preview are untrusted, so the prompt goes out
-		// as plain text rather than Markdown.
-		text := fmt.Sprintf("Claude 请求执行 %v：%v\n%v\n\n回复「yes %v」允许，「no %v」拒绝（群里需 @ 我）",
-			p["tool_name"], p["description"], p["input_preview"], p["request_id"], p["request_id"])
+		id, _ := p["request_id"].(string)
+		var request permission
+		request.tool, _ = p["tool_name"].(string)
+		request.description, _ = p["description"].(string)
+		request.preview, _ = p["input_preview"].(string)
+		b.mu.Lock()
+		b.pending[id] = request
+		b.mu.Unlock()
+		content, _ := json.Marshal(card(id, request, ""))
 		// The handler runs on the goroutine that reads stdin.
 		go func() {
-			if _, err := lark(ctx, text, "im", "+messages-reply", "--message-id="+*last, "--text", "-", "--as", "bot"); err != nil {
+			if _, err := lark(ctx, string(content), "im", "+messages-reply", "--message-id="+*last,
+				"--msg-type", "interactive", "--content", "-", "--as", "bot"); err != nil {
 				log.Print(err)
 			}
 		}()
 	})
 
-	consumed := make(chan struct{})
-	go func() {
-		err := b.consume(ctx)
-		if ctx.Err() == nil {
-			log.Fatal(err)
-		}
-		close(consumed)
-	}()
+	var consumers sync.WaitGroup
+	for key, handle := range map[string]func(context.Context, []byte){
+		"im.message.receive_v1": b.message,
+		"card.action.trigger":   b.action,
+	} {
+		consumers.Go(func() {
+			if err := b.consume(ctx, key, handle); ctx.Err() == nil {
+				log.Fatal(err)
+			}
+		})
+	}
 
 	// Returns when Claude Code closes stdin, or on SIGTERM / SIGINT.
 	if err := server.ServeStdio(b.srv); err != nil && !errors.Is(err, context.Canceled) {
 		log.Print(err)
 	}
 	stop()
-	<-consumed
+	consumers.Wait()
 }
 
 // lark runs lark-cli with stdin as its standard input and returns its

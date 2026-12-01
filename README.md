@@ -11,7 +11,7 @@ larkgo holds no Feishu credentials. It reads events from and sends through lark-
 
 ## Requirements
 
-- lark-cli with the bot identity ready, and the app subscribed to `im.message.receive_v1`.
+- lark-cli with the bot identity ready, and the app subscribed to the `im.message.receive_v1` event and the `card.action.trigger` callback.
 - Claude Code CLI signed in with a claude.ai account or a Console API key. Channels are a research preview, and a custom channel loads only with `--dangerously-load-development-channels`.
 
 ## Usage
@@ -52,4 +52,4 @@ the text, without the mention of the bot
 
 ## Approvals
 
-When a tool call waits for approval, larkgo replies to the last forwarded message with the request and a five-letter ID. Answer `yes <id>` or `no <id>`, mentioning the bot in a group. The dialog in the terminal stays open, and the first answer applies.
+When a tool call waits for approval, larkgo replies to the last forwarded message with a card that shows the request and two buttons. A click by an allowed sender answers the request, and the card then shows the answer instead of the buttons. Typing `yes <id>` or `no <id>` with the five-letter ID on the card works too; in a group, mention the bot. The dialog in the terminal stays open, and the first answer applies.

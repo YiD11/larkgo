@@ -23,13 +23,17 @@ const (
 	stranger = "ou_stranger"
 	botName  = "Bot Name"
 	timeout  = 10 * time.Second
+
+	messages = "im.message.receive_v1"
+	actions  = "card.action.trigger"
 )
 
 // larkCLI stands in for lark-cli. $FAKE holds its inputs and its logs:
 //
-//	events       lines `event consume` prints once $FAKE/go exists
-//	exit         exit code for the next `event consume`, used once
-//	consume.log  "run" per `event consume`, "eof" when its stdin closed
+//	events       messages that `event consume` prints once $FAKE/go exists
+//	actions      card clicks that `event consume` prints as they are appended
+//	exit.<key>   exit code for the next `event consume <key>`, used once
+//	consume.log  "run <key>" per `event consume`, "eof <key>" when its stdin closed
 //	im.log       arguments and stdin of every other command
 const larkCLI = `#!/bin/sh
 case "$1 $2" in
@@ -38,16 +42,23 @@ case "$1 $2" in
 "api GET")
 	echo '{"ok":true,"data":{"open_id":"ou_bot"}}' ;;
 "event consume")
-	echo run >> "$FAKE/consume.log"
-	code=$(cat "$FAKE/exit" 2>/dev/null) && rm "$FAKE/exit" && exit "$code"
+	echo "run $3" >> "$FAKE/consume.log"
+	code=$(cat "$FAKE/exit.$3" 2>/dev/null) && rm "$FAKE/exit.$3" && exit "$code"
 	echo "[event] ready event_key=$3" >&2
-	until [ -f "$FAKE/go" ]; do sleep 0.05; done
-	cat "$FAKE/events"
+	if [ "$3" = card.action.trigger ]; then
+		touch "$FAKE/actions"
+		tail -n +1 -f "$FAKE/actions" &
+	else
+		until [ -f "$FAKE/go" ]; do sleep 0.05; done
+		cat "$FAKE/events"
+	fi
 	cat > /dev/null
-	echo eof >> "$FAKE/consume.log" ;;
+	[ "$3" = card.action.trigger ] && kill $!
+	echo "eof $3" >> "$FAKE/consume.log" ;;
 *)
 	case "$*" in *om_fail*) echo '{"ok":false,"error":{"message":"no such message"}}' >&2; exit 1 ;; esac
-	{ echo "$*"; cat; echo; } >> "$FAKE/im.log" ;;
+	body=$(cat)
+	printf '%s\n%s\n\n' "$*" "$body" >> "$FAKE/im.log" ;;
 esac
 `
 
@@ -82,14 +93,14 @@ type proc struct {
 }
 
 // launch starts larkgo. consumeExit, when not zero, is the exit code of the
-// first `event consume`.
+// first `event consume` for messages.
 func launch(t *testing.T, consumeExit int, events ...string) *proc {
 	t.Helper()
 	p := &proc{t: t, dir: t.TempDir(), msgs: make(chan map[string]any, 16)}
 	p.write("lark-cli", larkCLI, 0o755)
 	p.write("events", strings.Join(append(events, ""), "\n"), 0o644)
 	if consumeExit != 0 {
-		p.write("exit", strconv.Itoa(consumeExit), 0o644)
+		p.write("exit."+messages, strconv.Itoa(consumeExit), 0o644)
 	}
 
 	p.cmd = exec.Command(bin)
@@ -124,7 +135,7 @@ func launch(t *testing.T, consumeExit int, events ...string) *proc {
 }
 
 // start launches larkgo, completes the MCP handshake and then lets the
-// stand-in print its events.
+// stand-in print its messages.
 func start(t *testing.T, consumeExit int, events ...string) *proc {
 	t.Helper()
 	p := launch(t, consumeExit, events...)
@@ -141,6 +152,35 @@ func start(t *testing.T, consumeExit int, events ...string) *proc {
 func (p *proc) write(name, content string, mode os.FileMode) {
 	p.t.Helper()
 	if err := os.WriteFile(filepath.Join(p.dir, name), []byte(content), mode); err != nil {
+		p.t.Fatal(err)
+	}
+}
+
+// click has the stand-in print one card.action.trigger event.
+func (p *proc) click(operator, token, requestID, behavior string) {
+	p.t.Helper()
+	value, _ := json.Marshal(map[string]string{"request_id": requestID, "behavior": behavior})
+	p.action(operator, token, string(value))
+}
+
+// action is click for a button with an arbitrary value.
+func (p *proc) action(operator, token, value string) {
+	p.t.Helper()
+	line, _ := json.Marshal(map[string]any{
+		"type":         "card.action.trigger",
+		"operator_id":  operator,
+		"message_id":   "om_card",
+		"chat_id":      "oc_1",
+		"token":        token,
+		"action_tag":   "button",
+		"action_value": value,
+	})
+	f, err := os.OpenFile(filepath.Join(p.dir, "actions"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.Write(append(line, '\n')); err != nil {
 		p.t.Fatal(err)
 	}
 }
@@ -210,6 +250,28 @@ func (p *proc) log(name, want string) string {
 	return ""
 }
 
+// sent waits until lark-cli has run n times with the given arguments and
+// returns the JSON that the last of those runs read from stdin.
+func (p *proc) sent(args string, n int) map[string]any {
+	p.t.Helper()
+	var content []byte
+	for deadline := time.Now().Add(timeout); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		content, _ = os.ReadFile(filepath.Join(p.dir, "im.log"))
+		runs := strings.Split(string(content), args+"\n")
+		if len(runs) <= n {
+			continue
+		}
+		stdin, _, _ := strings.Cut(runs[n], "\n")
+		var body map[string]any
+		if err := json.Unmarshal([]byte(stdin), &body); err != nil {
+			p.t.Fatalf("%s read %q from stdin: %v", args, stdin, err)
+		}
+		return body
+	}
+	p.t.Fatalf("lark-cli did not run %d times with %q:\n%s", n, args, content)
+	return nil
+}
+
 // stop closes larkgo's stdin, as Claude Code does on exit, and returns how
 // larkgo exited.
 func (p *proc) stop() error {
@@ -231,7 +293,7 @@ func (p *proc) stop() error {
 // message returns an im.message.receive_v1 event as lark-cli prints it.
 func message(id, chatType, sender, content string, mentionsBot bool) string {
 	ev := map[string]any{
-		"type":         "im.message.receive_v1",
+		"type":         messages,
 		"chat_id":      "oc_1",
 		"chat_type":    chatType,
 		"content":      content,
@@ -246,6 +308,26 @@ func message(id, chatType, sender, content string, mentionsBot bool) string {
 	}
 	line, _ := json.Marshal(ev)
 	return string(line)
+}
+
+// buttons returns the callback value of every button in a card.
+func buttons(node any) []string {
+	var values []string
+	switch node := node.(type) {
+	case []any:
+		for _, child := range node {
+			values = append(values, buttons(child)...)
+		}
+	case map[string]any:
+		if node["tag"] == "button" {
+			value := node["behaviors"].([]any)[0].(map[string]any)["value"].(map[string]any)
+			return []string{fmt.Sprint(value["request_id"], " ", value["behavior"])}
+		}
+		for _, child := range node {
+			values = append(values, buttons(child)...)
+		}
+	}
+	return values
 }
 
 func TestDeclaresChannel(t *testing.T) {
@@ -297,7 +379,7 @@ func TestForwardsMessages(t *testing.T) {
 	}
 }
 
-func TestRecognizesVerdicts(t *testing.T) {
+func TestRecognizesTypedVerdicts(t *testing.T) {
 	p := start(t, 0,
 		message("om_1", "group", owner, "yes abcde", true),
 		message("om_2", "p2p", owner, "NO Abcde", false),
@@ -335,41 +417,85 @@ func TestReply(t *testing.T) {
 }
 
 func TestRelaysPermissionRequest(t *testing.T) {
-	request := map[string]any{
-		"method": "notifications/claude/channel/permission_request",
-		"params": map[string]any{"request_id": "abcde", "tool_name": "Bash", "description": "List files", "input_preview": `{"command":"ls"}`},
+	const (
+		reply  = "im +messages-reply --message-id=om_1 --msg-type interactive --content - --as bot"
+		update = "api POST /open-apis/interactive/v1/card/update --as bot --data -"
+	)
+	request := func(id string) map[string]any {
+		return map[string]any{
+			"method": "notifications/claude/channel/permission_request",
+			"params": map[string]any{"request_id": id, "tool_name": "Bash", "description": "List files", "input_preview": `{"command":"ls"}`},
+		}
+	}
+	// describes reports whether a card still shows what was asked.
+	describes := func(card any) bool {
+		text := fmt.Sprint(card)
+		return strings.Contains(text, "Bash") && strings.Contains(text, "List files") && strings.Contains(text, `{"command":"ls"}`)
+	}
+	answer := func(p *proc, id, behavior string) {
+		t.Helper()
+		params := p.notification("notifications/claude/channel/permission")
+		if params["request_id"] != id || params["behavior"] != behavior {
+			t.Errorf("verdict = %v, want %s %s", params, id, behavior)
+		}
 	}
 
-	t.Run("to the last message", func(t *testing.T) {
+	t.Run("as a card under the last message", func(t *testing.T) {
 		p := start(t, 0, message("om_1", "p2p", owner, "do it", false))
 		p.notification("notifications/claude/channel")
 		p.log("im.log", "im reactions create --message-id=om_1")
 
-		p.send(request)
-		prompt := p.log("im.log", "im +messages-reply --message-id=om_1 --text - --as bot\n")
-		for _, want := range []string{"Bash", "List files", `{"command":"ls"}`, "yes abcde", "no abcde"} {
-			if !strings.Contains(prompt, want) {
-				t.Errorf("prompt lacks %q:\n%s", want, prompt)
-			}
+		p.send(request("abcde"))
+		prompt := p.sent(reply, 1)
+		if !describes(prompt) || !strings.Contains(fmt.Sprint(prompt), "yes abcde") {
+			t.Errorf("card lacks the request or the typed answer: %v", prompt)
+		}
+		if got := fmt.Sprint(buttons(prompt)); got != "[abcde allow abcde deny]" {
+			t.Errorf("buttons answer %s, want allow and deny for abcde", got)
+		}
+
+		// Clicks are handled in order, so the first verdict being the
+		// owner's allow shows that the three before it were ignored.
+		p.click(stranger, "tok_0", "abcde", "deny")
+		p.click(owner, "tok_0", "zzzzz", "deny")       // not a request that was relayed
+		p.action(owner, "tok_0", `{"action":"other"}`) // a card larkgo did not send
+		p.click(owner, "tok_1", "abcde", "allow")
+		answer(p, "abcde", "allow")
+
+		answered := p.sent(update, 1)
+		if answered["token"] != "tok_1" || !describes(answered["card"]) || len(buttons(answered["card"])) != 0 {
+			t.Errorf("update = %v, want the request without buttons, by token tok_1", answered)
+		}
+
+		// A card answers once: the next verdict belongs to the next request.
+		p.click(owner, "tok_2", "abcde", "deny")
+		p.send(request("fghij"))
+		p.sent(reply, 2)
+		p.click(owner, "tok_3", "fghij", "deny")
+		answer(p, "fghij", "deny")
+		if prompt, denied := p.sent(reply, 2), p.sent(update, 2); fmt.Sprint(denied["card"]) == fmt.Sprint(prompt) || fmt.Sprint(denied["card"]) == fmt.Sprint(answered["card"]) {
+			t.Errorf("a denied card looks like a waiting or an allowed one: %v", denied)
 		}
 	})
 
 	t.Run("nowhere before any message", func(t *testing.T) {
 		p := start(t, 0)
-		p.send(request)
+		p.send(request("abcde"))
 		p.call("tools/call", map[string]any{"name": "reply", "arguments": map[string]any{"message_id": "om_9", "text": "x"}})
 		if replies := p.log("im.log", "--message-id=om_9"); strings.Count(replies, "+messages-reply") != 1 {
-			t.Errorf("a prompt was sent:\n%s", replies)
+			t.Errorf("a card was sent:\n%s", replies)
 		}
 	})
 }
 
-func TestStopsConsumerByClosingStdin(t *testing.T) {
+func TestStopsConsumersByClosingStdin(t *testing.T) {
 	p := start(t, 0)
 	if err := p.stop(); err != nil {
 		t.Errorf("larkgo exited with %v", err)
 	}
-	p.log("consume.log", "eof")
+	for _, key := range []string{messages, actions} {
+		p.log("consume.log", "eof "+key)
+	}
 }
 
 func TestRestartsConsumer(t *testing.T) {
@@ -377,8 +503,9 @@ func TestRestartsConsumer(t *testing.T) {
 	if params := p.notification("notifications/claude/channel"); params["content"] != "after restart" {
 		t.Errorf("content = %q", params["content"])
 	}
-	if runs := p.log("consume.log", "run\nrun\n"); strings.Count(runs, "run") != 2 {
-		t.Errorf("consumer ran %d times, want 2", strings.Count(runs, "run"))
+	runs := p.log("consume.log", "run "+messages)
+	if n := strings.Count(runs, "run "+messages); n != 2 {
+		t.Errorf("the message consumer ran %d times, want 2:\n%s", n, runs)
 	}
 }
 
